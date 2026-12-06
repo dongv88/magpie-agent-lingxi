@@ -29,6 +29,19 @@ const DEFAULT_KEY = "magpie"
 const PREFIX = "magpie/"
 const EXCLUDE = ["wps-lingxi/"]
 const INTERVAL_MS = 5000
+// Lingxi's own reasoning levels (the 深度思考 of its edit-model dialog), in its
+// order; any other value it holds reads as "default", the level its model picks.
+const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"]
+// magpie's order for the same levels, so one a model has no entry for goes to
+// the nearest it does (catalog.EffortRank).
+const EFFORT_RANK = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+// The level picked on magpie's Agents page for this agent (settings.json's
+// agentEfforts, which the `effort: true` field the agent declares writes), else
+// LINGXI_REASONING_EFFORT. "" follows what Lingxi already holds per model,
+// "none" turns reasoning off, a level is written into every model magpie
+// serves.
+const AGENT_ID = "lingxi"
+const SETTINGS = join(HOME, ".config", "magpie", "settings.json")
 // The plugin host is short-lived: magpie loads it, runs it and recycles it, so a
 // stale heartbeat does not mean the plugin is off. Liveness comes from the
 // signals that do mean stop: the plugin turned off or removed in magpie, or the
@@ -139,7 +152,10 @@ function detectExe() {
   }
   const ps = `$d = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '灵犀|lingxi' } | Select-Object -First 1; if ($d) { if ($d.DisplayIcon) { ($d.DisplayIcon -split ',')[0] } elseif ($d.InstallLocation) { Join-Path $d.InstallLocation 'WPS 灵犀.exe' } }`
   try {
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 10000, windowsHide: true })
+    // powershellPath: a daemon started by WMI does not always get System32 on its
+    // PATH, and a bare "powershell.exe" then fails with ENOENT (no detection, no
+    // debug port on the shortcuts).
+    const r = spawnSync(powershellPath(), ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 10000, windowsHide: true })
     const out = (r.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop()
     if (out && existsSync(out)) return out
   } catch {}
@@ -382,12 +398,54 @@ function upstreamOf(gateway) {
   return gateway.replace(/\/+$/, "").replace(/\/v1$/, "")
 }
 
+// normalizeEffort is a level Lingxi understands, "none" for reasoning off, ""
+// to follow the level Lingxi already holds for a model.
+function normalizeEffort(v) {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : ""
+  if (!s || s === "default" || s === "off" || s === "follow" || s === "dynamic") return ""
+  if (s === "none" || s === "disabled") return "none"
+  return EFFORT_LEVELS.includes(s) ? s : ""
+}
+
+// readEffort is the reasoning level picked for this agent on magpie's Agents
+// page, else LINGXI_REASONING_EFFORT ("" to follow Lingxi's own choice).
+async function readEffort() {
+  const env = normalizeEffort(process.env.LINGXI_REASONING_EFFORT)
+  if (env) return env
+  try {
+    const j = JSON.parse(await readFile(SETTINGS, "utf8"))
+    const picked = j?.agentEfforts?.[AGENT_ID] ?? j?.agentEfforts?.[AGENT_ID.toUpperCase()]
+    return normalizeEffort(picked)
+  } catch {
+    return ""
+  }
+}
+
+// effortLevelsOf is a model's reasoning levels as Lingxi names them, [] for a
+// model that doesn't reason: magpie's catalog gives the same levels (with
+// "none" for off, which Lingxi has no entry for).
+function effortLevelsOf(m) {
+  const raw = Array.isArray(m?.reasoning_levels) && m.reasoning_levels.length
+    ? m.reasoning_levels
+    : Array.isArray(m?.supported_reasoning_levels)
+      ? m.supported_reasoning_levels.map((e) => (typeof e === "string" ? e : e?.effort))
+      : []
+  const levels = raw
+    .map((l) => String(l || "").trim().toLowerCase())
+    .filter((l) => EFFORT_LEVELS.includes(l))
+  if (levels.length) return [...new Set(levels)]
+  return m?.reasoning === true ? EFFORT_LEVELS.slice() : []
+}
+
+// magpieModels is the models magpie serves, each with the levels it reasons at.
 async function magpieModels(gateway, key) {
   const url = `${gateway.replace(/\/+$/, "")}/models`
   const r = await fetch(url, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(4000) })
   if (!r.ok) throw new Error(`GET ${url} -> ${r.status}`)
   const j = await r.json()
-  return (j.data || []).map((m) => m.id).filter((id) => !EXCLUDE.some((p) => id === p || id.startsWith(p)))
+  return (j.data || [])
+    .filter((m) => typeof m?.id === "string" && !EXCLUDE.some((p) => m.id === p || m.id.startsWith(p)))
+    .map((m) => ({ id: m.id, levels: effortLevelsOf(m) }))
 }
 
 function encKey(k) {
@@ -413,7 +471,7 @@ async function handleProxy(req, res) {
       const models = await magpieModels(cfg.gateway, cfg.key)
       const payload = {
         object: "list",
-        data: models.map((id) => ({ id: PREFIX + id, object: "model", owned_by: "magpie" })),
+        data: models.map((m) => ({ id: PREFIX + m.id, object: "model", owned_by: "magpie" })),
       }
       res.writeHead(200, { "content-type": "application/json" })
       res.end(JSON.stringify(payload))
@@ -545,21 +603,24 @@ async function syncOnce() {
     if (!models.length) { logThrottled("empty", "no magpie models to sync"); return }
     if (!proxyPort) { logThrottled("proxy", "proxy not listening yet"); return }
 
+    const effort = await readEffort()
     const endpoint = `http://127.0.0.1:${proxyPort}/v1`
-    const entries = models.map((id) => ({
-      id: "magpie_" + id.replace(/[^a-zA-Z0-9._-]+/g, "_"),
+    const entries = models.map((m) => ({
+      id: "magpie_" + m.id.replace(/[^a-zA-Z0-9._-]+/g, "_"),
       provider_id: "custom",
       endpoint,
-      model_name: PREFIX + id,
+      model_name: PREFIX + m.id,
       api_key: encKey(cfg.key),
       api_format: "chat_completions",
-      reasoning: false,
+      // the levels this model reasons at, for the level picked below; not
+      // a field Lingxi stores
+      levels: m.levels,
     }))
-    const idByModel = new Map(models.map((id, i) => [id, entries[i].id]))
+    const idByModel = new Map(models.map((m, i) => [m.id, entries[i].id]))
     const wantedSel = cfg.model && idByModel.has(cfg.model) ? "custom_model_" + idByModel.get(cfg.model) : ""
     // What Lingxi should end up holding. Once it holds exactly this, a Lingxi
     // that runs without the debug port needs nothing from us.
-    const hash = JSON.stringify({ models, sel: wantedSel, endpoint })
+    const hash = JSON.stringify({ models, sel: wantedSel, endpoint, effort })
 
     const page = await cdpPage()
     if (!page) {
@@ -584,11 +645,49 @@ async function syncOnce() {
       const entries = ${JSON.stringify(entries)};
       const wantedSel = ${JSON.stringify(wantedSel)};
       const cfgModel = ${JSON.stringify(cfg.model)};
+      const effort = ${JSON.stringify(effort)};
+      const LEVELS = ${JSON.stringify(EFFORT_LEVELS)};
+      const RANK = ${JSON.stringify(EFFORT_RANK)};
+      // nearest is the level this model has closest to the one picked (magpie's
+      // catalog.NearestEffort: ties go to the higher level).
+      const nearest = (want, levels) => {
+        if (!Array.isArray(levels) || !levels.length || levels.includes(want)) return want;
+        const at = RANK.indexOf(want);
+        if (at < 0) return want;
+        let best = want, dist = RANK.length;
+        for (const l of levels) {
+          const i = RANK.indexOf(l);
+          if (i < 0 || l === 'none') continue;
+          const d = Math.abs(i - at);
+          if (d < dist || (d === dist && i > at)) { best = l; dist = d; }
+        }
+        return best;
+      };
       let cur = [];
       try { cur = JSON.parse(localStorage.getItem(KEY) || '[]') } catch (e) {}
       if (!Array.isArray(cur)) cur = [];
       const kept = cur.filter(e => !(e && String(e.id || '').startsWith(MAGPIE_ID)));
-      const next = kept.concat(entries);
+      const prev = new Map(cur.filter(e => e && String(e.id || '').startsWith(MAGPIE_ID)).map(e => [e.id, e]));
+      const next = kept.concat(entries.map((e) => {
+        // the model's own levels are ours, not a field Lingxi stores
+        const { levels, ...base } = e;
+        const old = prev.get(e.id) || {};
+        let reasoning = false, level = 'default';
+        if (effort === 'none') {
+          // off, whichever level the model reasons at
+        } else if (effort) {
+          // the level picked in magpie, at the nearest this model reasons at; a
+          // model that doesn't reason keeps it off
+          reasoning = levels.length > 0;
+          level = reasoning ? nearest(effort, levels) : 'default';
+        } else {
+          // follow what Lingxi already holds for this model (users pick it in
+          // its edit-model dialog), off for one it has nothing for
+          reasoning = old.reasoning === true;
+          level = reasoning && LEVELS.includes(old.reasoning_effort) ? old.reasoning_effort : 'default';
+        }
+        return { ...base, reasoning, reasoning_effort: level, support_multimodal: old.support_multimodal === true };
+      }));
       let changed = false;
       if (JSON.stringify(next) !== JSON.stringify(cur)) { localStorage.setItem(KEY, JSON.stringify(next)); changed = true; }
       const nowSel = localStorage.getItem(SEL) || '';
@@ -616,7 +715,7 @@ async function syncOnce() {
     const val = out.result?.value || {}
     writeSynced(hash)
     if (val.changed) {
-      await log(`synced ${val.count} models, selected=${val.selected || "(none)"}`)
+      await log(`synced ${val.count} models at ${effort || "Lingxi's own"} effort, selected=${val.selected || "(none)"}`)
       await cdp.send("Runtime.evaluate", { expression: "setTimeout(() => location.reload(), 600); true", returnByValue: true }).catch(() => {})
     } else if (Date.now() - lastOkAt > 60 * 60 * 1000) {
       lastOkAt = Date.now()
@@ -669,7 +768,7 @@ log(`daemon started pid=${process.pid} host-heartbeat-age=${Math.round(heartbeat
 let lastExe = ""
 const found = ensureInstall()
 if (found) { lastExe = found; log(`lingxi at ${found}`) }
-giveShortcutsDebugPort(found).catch(() => {})
+giveShortcutsDebugPort(found || lingxiExe()).catch(() => {})
 startProxy().then((p) => { if (!p) log("proxy: no free port"); else syncOnce() })
 setInterval(syncOnce, INTERVAL_MS)
 setInterval(() => {
