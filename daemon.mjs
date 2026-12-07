@@ -343,8 +343,10 @@ function readSynced() {
   try { return JSON.parse(readFileSync(SYNCED, "utf8")) } catch { return {} }
 }
 
-function writeSynced(hash) {
-  try { writeFileSync(SYNCED, JSON.stringify({ hash, at: new Date().toISOString() })) } catch {}
+// effort is the level last written into 灵犀, so the same pick is not applied
+// twice (see the enforce flag in sync).
+function writeSynced(hash, effort) {
+  try { writeFileSync(SYNCED, JSON.stringify({ hash, at: new Date().toISOString(), effort })) } catch {}
 }
 
 // A failed restart must not repeat on every magpie start, so the cooldown is
@@ -613,6 +615,10 @@ async function syncOnce() {
     if (!proxyPort) { logThrottled("proxy", "proxy not listening yet"); return }
 
     const effort = await readEffort()
+    // Apply the level picked in magpie once, the first time it is seen. After
+    // that 灵犀 owns the level: editing 深度思考 in its edit-model dialog sticks
+    // instead of being written back (which would also reload the page).
+    const enforce = effort !== "" && effort !== (readSynced().effort || "")
     const endpoint = `http://127.0.0.1:${proxyPort}/v1`
     const entries = models.map((m) => ({
       id: "magpie_" + m.id.replace(/[^a-zA-Z0-9._-]+/g, "_"),
@@ -655,6 +661,7 @@ async function syncOnce() {
       const wantedSel = ${JSON.stringify(wantedSel)};
       const cfgModel = ${JSON.stringify(cfg.model)};
       const effort = ${JSON.stringify(effort)};
+      const enforce = ${JSON.stringify(enforce)};
       const LEVELS = ${JSON.stringify(EFFORT_LEVELS)};
       const RANK = ${JSON.stringify(EFFORT_RANK)};
       // nearest is the level this model has closest to the one picked (magpie's
@@ -682,18 +689,18 @@ async function syncOnce() {
         const { levels, ...base } = e;
         const old = prev.get(e.id) || {};
         let reasoning = false, level = 'default';
-        if (effort === 'none') {
-          // off, whichever level the model reasons at
-        } else if (effort) {
-          // the level picked in magpie, at the nearest this model reasons at; a
-          // model that doesn't reason keeps it off
-          reasoning = levels.length > 0;
-          level = reasoning ? nearest(effort, levels) : 'default';
-        } else {
-          // follow what Lingxi already holds for this model (users pick it in
-          // its edit-model dialog), off for one it has nothing for
+        if (!enforce) {
+          // the pick was applied already, so Lingxi owns this model's level now
+          // (users change it in its edit-model dialog); keep what it holds
           reasoning = old.reasoning === true;
           level = reasoning && LEVELS.includes(old.reasoning_effort) ? old.reasoning_effort : 'default';
+        } else if (effort === 'none') {
+          // off, whichever level the model reasons at
+        } else {
+          // the level just picked in magpie, at the nearest this model reasons
+          // at; a model that doesn't reason keeps it off
+          reasoning = levels.length > 0;
+          level = reasoning ? nearest(effort, levels) : 'default';
         }
         return { ...base, reasoning, reasoning_effort: level, support_multimodal: old.support_multimodal === true };
       }));
@@ -722,9 +729,9 @@ async function syncOnce() {
     })()`
     const out = await cdp.send("Runtime.evaluate", { expression: expr, returnByValue: true })
     const val = out.result?.value || {}
-    writeSynced(hash)
+    writeSynced(hash, effort)
     if (val.changed) {
-      await log(`synced ${val.count} models at ${effort || "Lingxi's own"} effort, selected=${val.selected || "(none)"}`)
+      await log(`synced ${val.count} models at ${(enforce ? effort : "") || "Lingxi's own"} effort, selected=${val.selected || "(none)"}`)
       await cdp.send("Runtime.evaluate", { expression: "setTimeout(() => location.reload(), 600); true", returnByValue: true }).catch(() => {})
     } else if (Date.now() - lastOkAt > 60 * 60 * 1000) {
       lastOkAt = Date.now()

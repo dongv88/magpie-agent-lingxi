@@ -52,8 +52,11 @@ level from a chat request and fits it to the model, so the plugin only has to
 write it into the entries it syncs. The 灵犀 row on magpie's Agents page
 therefore carries magpie's **effort** field:
 
-- **A level picked there** is written into every model the plugin syncs, so
-  灵犀 asks for it on every turn.
+- **A level picked there** is written into every model the plugin syncs, once,
+  the first time the sync sees it (or sees it change). The sync records the
+  level it wrote, and after that 灵犀 owns the setting: change 深度思考 in
+  灵犀's edit-model dialog and it sticks instead of being written back — the
+  plugin only takes over again when the level on magpie's page changes.
 - **Nothing picked** (the field's empty first entry) follows whatever 灵犀
   itself holds for each model: set 深度思考 in 灵犀's edit-model dialog and the
   sync keeps it.
