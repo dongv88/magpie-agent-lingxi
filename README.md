@@ -140,6 +140,16 @@ off or removed, or when the magpie gateway has been unreachable for 10 minutes.
   does not by itself perform a sync while 灵犀 is already running without the
   debug port. Start 灵犀 with `launch-lingxi.cmd` first, then toggle the plugin
   off/on (or `magpie lingxi <model>`) to give the daemon a chance to sync.
+- **The effort picked in magpie has no effect (深度思考 stays off)**: the
+  daemon reads magpie's `settings.json` from `$XDG_CONFIG_HOME/magpie` when it
+  is set, and from `~/.config/magpie` otherwise — the same folder magpie's
+  `internal/appdir.Config` names. Before 0.1.7 it read `~/.config/magpie`
+  outright, which on a machine whose `XDG_CONFIG_HOME` is redirected (a
+  portable install, a D: drive setup) is a stale copy without
+  `agentEfforts`: the sync then saw no pick and left every model following
+  灵犀's own level. `daemon.log` shows the level it used
+  (`synced N models at max effort, …`; `at Lingxi's own effort` means no pick
+  was found).
 - **Models show but fail**: check the proxy port in `daemon.log` and that the
   magpie gateway is at `127.0.0.1:3425`.
 - **After a 灵犀 update**: the app may restart without the debug port; run

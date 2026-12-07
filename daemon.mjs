@@ -15,7 +15,16 @@ import { fileURLToPath } from "node:url"
 const HOME = homedir()
 const HERE = fileURLToPath(new URL(".", import.meta.url))
 const CONFIG = join(HOME, ".config", "magpie", "lingxi.json")
-const PLUGINS = join(HOME, ".config", "magpie", "plugins.json")
+// magpie's own config folder: $XDG_CONFIG_HOME/magpie when set, else
+// ~/.config/magpie (internal/appdir.Config). Hardcoding ~/.config reads a stale
+// copy on a machine whose XDG_CONFIG_HOME is elsewhere (a D: drive kept by the
+// install-to-D-drive setup, a portable install), so settings.json there has no
+// agentEfforts and the effort picked on the Agents page is never seen.
+const MAGPIE_CONFIG = (() => {
+  const x = process.env.XDG_CONFIG_HOME
+  return x && /^([A-Za-z]:[\\/]|[\\/])/.test(x) ? join(x, "magpie") : join(HOME, ".config", "magpie")
+})()
+const PLUGINS = join(MAGPIE_CONFIG, "plugins.json")
 const DATA = join(HOME, ".config", "magpie", "lingxi-agent")
 const MARKER = join(DATA, "installed")
 const INSTALL = join(DATA, "install.json")
@@ -41,7 +50,7 @@ const EFFORT_RANK = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 // "none" turns reasoning off, a level is written into every model magpie
 // serves.
 const AGENT_ID = "lingxi"
-const SETTINGS = join(HOME, ".config", "magpie", "settings.json")
+const SETTINGS = join(MAGPIE_CONFIG, "settings.json")
 // The plugin host is short-lived: magpie loads it, runs it and recycles it, so a
 // stale heartbeat does not mean the plugin is off. Liveness comes from the
 // signals that do mean stop: the plugin turned off or removed in magpie, or the
